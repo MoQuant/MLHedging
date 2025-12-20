@@ -6,6 +6,8 @@
 #include <curl/curl.h>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
+#include <algorithm>
+#include <sstream>
 
 using namespace boost::property_tree;
 
@@ -40,30 +42,33 @@ std::string Request(const std::string& url) {
     return response;
 }
 
-std::map<std::string, double> StockData(std::string ticker){
-    auto drift = [](std::vector<double> x){
+void Cyclone(std::map<std::string, double> & F, std::string ticker){
+
+    auto drift = [](std::vector<double> u){
         double total = 0;
-        for(auto & i : x){
+        for(auto & i : u){
             total += i;
         }
-        return total / (double) x.size();
+        total /= (double) u.size();
+        return total;
     };
 
-    auto stdev = [&](std::vector<double> x){
+    auto sigma = [&](std::vector<double> u){
         double total = 0;
-        double mu = drift(x);
-        for(auto & i : x){
+        double mu = drift(u);
+        for(auto & i : u){
             total += pow(i - mu, 2);
         }
-        return pow(total / ((double) x.size() - 1), 0.5);
+        total /= ((double) u.size() - 1);
+        return pow(total, 0.5);
     };
 
-    std::map<std::string, double> result;
+
     std::string response = Request(address(ticker));
     std::stringstream ss(response);
     ptree df;
     read_json(ss, df);
-    std::vector<double> prices, ror;
+    std::vector<double> prices, returns;
 
     for(ptree::const_iterator it = df.begin(); it != df.end(); ++it){
         for(ptree::const_iterator jt = it->second.begin(); jt != it->second.end(); ++jt){
@@ -72,33 +77,27 @@ std::map<std::string, double> StockData(std::string ticker){
             }
         }
     }
-
     std::reverse(prices.begin(), prices.end());
-
     for(int i = 1; i < prices.size(); ++i){
-        ror.push_back(prices[i]/prices[i-1] - 1.0);
+        returns.push_back(prices[i]/prices[i-1] - 1.0);
     }
-
-    result["S"] = prices[prices.size() - 1];
-    result["drift"] = drift(ror);
-    result["sigma"] = stdev(ror);
-
-    return result;
+    F["S"] = prices[prices.size() - 1];
+    F["drift"] = drift(returns);
+    F["sigma"] = sigma(returns);
 }
 
-struct HedgingRatio : torch::nn::Module {
-    torch::nn::Linear layer1{nullptr}, layer2{nullptr}, layer3{nullptr};
+struct NNET : torch::nn::Module {
 
-    HedgingRatio(int64_t var_size){
-        layer1 = register_module("layer1", torch::nn::Linear(var_size, 16));
-        layer2 = register_module("layer2", torch::nn::Linear(16, 16));
-        layer3 = register_module("layer3", torch::nn::Linear(16, var_size));
+    torch::nn::Linear layer1{nullptr}, layer2{nullptr};
+
+    NNET(){
+        layer1 = register_module("layer1", torch::nn::Linear(2, 16));
+        layer2 = register_module("layer2", torch::nn::Linear(16, 1));
     }
 
     torch::Tensor forward(torch::Tensor x){
         x = torch::relu(layer1->forward(x));
-        x = torch::relu(layer2->forward(x));
-        x = layer3->forward(x);
+        x = layer2->forward(x);
         return x;
     }
 
@@ -107,46 +106,46 @@ struct HedgingRatio : torch::nn::Module {
 int main()
 {
     std::string ticker = "SPY";
+    std::map<std::string, double> F;
+    Cyclone(std::ref(F), ticker);
 
-    std::map<std::string, double> params = StockData(ticker);
+    NNET model;
 
-    int steps = 100;
-    double t = 1.0 / 252.0;
-    double K = 700.00;
-    int epochs = 300;
+    int epochs = 100;
+    int N = 200;
+    double T = 1.0;
 
-    torch::Tensor ST = params["S"]*torch::exp((params["drift"] - 0.5*pow(params["sigma"], 2))*t - params["sigma"]*torch::randn(steps));
-    torch::Tensor S0 = torch::full_like(ST, params["S"]);
+    double strike = F["S"]*1.11;
 
-    torch::Tensor Y = K - ST;
-    
-    HedgingRatio model(1);
-    
-    torch::Tensor hedge = torch::tensor({1.0}, torch::requires_grad(true));
+    torch::Tensor ST = F["S"]*torch::exp((F["drift"] - 0.5*pow(F["sigma"], 2))*T + F["sigma"]*torch::randn(N));
+    torch::Tensor tau = torch::rand(N)*T;
 
-    std::vector<torch::Tensor> items;
+    torch::Tensor X = torch::stack({ST, tau}).transpose(-2, 1);
+
+    torch::Tensor Y = ST - strike;
+
+    torch::Tensor hedge_ratio = torch::tensor({1.0}, torch::requires_grad(true));
+
+    std::vector<torch::Tensor> params;
     for(auto & i : model.parameters()){
-        items.push_back(i);
+        params.push_back(i);
     }
-    items.push_back(hedge);
+    params.push_back(hedge_ratio);
 
-    torch::optim::Adam optimizer(items, torch::optim::AdamOptions(0.005));
-    
-    for(int epoch = 1; epoch < epochs; ++epoch){
-        torch::Tensor the_output = model.forward(S0.view({-1, 1}));
-        torch::Tensor pnl = items[items.size()-1]*(ST - S0);
-        torch::Tensor loss = torch::mean(pow(Y - pnl, 2));
+    torch::optim::Adam optimizer(params, torch::optim::AdamOptions(0.001));
+    torch::nn::MSELoss criterion;
+
+    for(int epoch = 0; epoch < epochs; ++epoch){
+        torch::Tensor the_out = model.forward(X);
+        torch::Tensor loss = params[params.size() - 1]*criterion(the_out, Y.view({-1, 1}));
         optimizer.zero_grad();
         loss.backward();
         optimizer.step();
-        std::cout << "Epoch: " << epoch << " | Loss: " << loss.item() << std::endl;
+        std::cout << "Epoch: " << epoch + 1 << " | Loss: " << loss.item() << std::endl;
     }
 
-
-
-    std::cout << "\nStock: " << ticker << std::endl;
-    std::cout << "Hedging Ratio: " << items[items.size()-1] << std::endl;
-    
+    std::cout << "\nStock Examined: " << ticker << std::endl;
+    std::cout << "Delta Hedging Ratio: " << params[params.size() - 1] << std::endl;
 
     return 0;
 }
